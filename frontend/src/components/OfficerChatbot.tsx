@@ -638,7 +638,12 @@ Please ask regarding a specific **facility name / ID**, **district**, **state**,
     setIsThinking(true);
 
     try {
-      // 1. Try backend Gemini API (60s timeout)
+      // 1. Try backend Gemini API (60s timeout) with conversation history for follow-ups
+      const historyPayload = messages
+        .filter((m) => m.id !== 'welcome')
+        .slice(-8)
+        .map((m) => ({ sender: m.sender, text: m.text }));
+
       const controller = new AbortController();
       const fetchTimeout = setTimeout(() => controller.abort(), 60000);
       const res = await fetch(`${API}/chat`, {
@@ -646,6 +651,7 @@ Please ask regarding a specific **facility name / ID**, **district**, **state**,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query: query.trim(),
+          history: historyPayload,
           customApiKey: geminiKey || undefined
         }),
         signal: controller.signal

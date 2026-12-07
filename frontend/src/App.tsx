@@ -131,9 +131,88 @@ function mapRawFacility(f: any): IndustrialFacility {
   };
 }
 
+function mapRawFireToEpisode(f: any, dec?: any): ThermalEpisode {
+  const savedStatus = (f.reviewStatus || dec?.status || 'AWAITING VERIFICATION') as ThermalEpisode['status'];
+  const savedConf = f.reviewConfidence ?? dec?.confidence ?? f.confidence;
+  const savedNotes = f.reviewNotes ?? dec?.notes ?? undefined;
+  const savedClass = f.groundTruthClassification ?? dec?.classification ?? undefined;
+  const savedRejectReason = f.rejectionReason ?? dec?.rejection_reason ?? undefined;
+  const mlLabel = savedStatus === 'REJECTED_GLINT'
+    ? (savedRejectReason || 'Solar Glint (Rejected)')
+    : (f.classification || 'UNKNOWN').toUpperCase();
+
+  return {
+    id: f.id,
+    title: f.title,
+    districtState: f.state || 'Southern Zone',
+    coordinates: {
+      lat: f.lat,
+      lng: f.lng,
+      latStr: `${f.lat.toFixed(4)}° N`,
+      lngStr: `${f.lng.toFixed(4)}° E`,
+    },
+    sensorPlatform: f.satellite || 'VIIRS SNPP',
+    firstDetectedUtc: `${f.acq_date} UTC`,
+    timelineAge: 'Active (Recent)',
+    relativeTime: 'Recent',
+    radiantHeatMw: f.frp,
+    frpPeakMw: f.frp,
+    mlInference: mlLabel,
+    confidence: savedConf,
+    riskLevel: f.risk,
+    urgencyTier: f.risk === 'CRITICAL' ? 'TIER 1 - IMMEDIATE' : f.risk === 'HIGH' ? 'TIER 2 - PRIORITY' : 'ROUTINE',
+    ppacProximityKm: f.dist_km,
+    status: savedStatus,
+    groundTruthClassification: savedClass,
+    notes: savedNotes,
+    directAlertSent: f.directAlertSent ?? Boolean(dec?.direct_alert_sent),
+    decisionTimestamp: f.decisionTimestamp ?? dec?.decision_timestamp,
+    rejectionReason: savedRejectReason,
+    escalationReason: f.escalationReason,
+    escalatedAt: f.escalatedAt,
+    escalatedTo: f.escalatedTo,
+    topoData: {
+      frontAdvance: 'N/A',
+      perimeter: `${f.dist_km} km`,
+      elevation: 'Unknown',
+      landCoverMatrix: `Dominant: ${f.lulc_dominant}`,
+      flameFrontWidth: 'N/A',
+      imageUrl: '',
+    },
+    thermalData: {
+      temperatureRange: 'SLSTR TIR',
+      contrast: `${f.frp} MW`,
+      facilityBufferCheck: `${f.dist_km} km`,
+      imageUrl: '',
+    },
+    lulcData: {
+      dominantClass: f.lulc_dominant,
+      cropsPct: f.lulc_crops,
+      treesPct: f.lulc_trees,
+      urbanPct: f.lulc_urban,
+      rangelandPct: f.lulc_rangeland,
+    },
+  };
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<ScreenTab>('historical');
   const [episodes, setEpisodes] = useState<ThermalEpisode[]>([]);
+  const [prioritizedEpisodeId, setPrioritizedEpisodeId] = useState<string | null>(null);
+  const [escalations, setEscalations] = useState<any[]>([]);
+  const [reviewStats, setReviewStats] = useState<{
+    confirmedCount: number;
+    rejectedCount: number;
+    escalatedCount: number;
+    totalDecisions: number;
+    openEscalationsCount: number;
+  }>({
+    confirmedCount: 0,
+    rejectedCount: 0,
+    escalatedCount: 0,
+    totalDecisions: 0,
+    openEscalationsCount: 0,
+  });
   const [facilities, setFacilities] = useState<IndustrialFacility[]>(() => rawFacilitiesData.map(mapRawFacility));
   const [analyst, setAnalyst] = useState<AnalystUser>(CURRENT_ANALYST);
   const [isLoading, setIsLoading] = useState(true);
@@ -160,59 +239,33 @@ export default function App() {
   useEffect(() => {
     const load = async () => {
       try {
-        const [firesRes, facsRes] = await Promise.all([
+        const [firesRes, facsRes, reviewsRes] = await Promise.all([
           fetch(`${API}/fires?limit=200`),
           fetch(`${API}/facilities?limit=208`),
+          fetch(`${API}/reviews`),
         ]);
+
+        let decisionMap = new Map<string, any>();
+        if (reviewsRes.ok) {
+          const revData = await reviewsRes.json();
+          if (Array.isArray(revData.decisions)) {
+            for (const d of revData.decisions) {
+              decisionMap.set(d.episode_id, d);
+            }
+          }
+          if (Array.isArray(revData.escalations)) {
+            setEscalations(revData.escalations);
+          }
+          if (revData.stats) {
+            setReviewStats(revData.stats);
+          }
+        }
 
         if (firesRes.ok) {
           const data = await firesRes.json();
-          // Map API response to ThermalEpisode shape
-          const eps: ThermalEpisode[] = data.items.map((f: any) => ({
-            id: f.id,
-            title: f.title,
-            districtState: f.state || 'Southern Zone',
-            coordinates: {
-              lat: f.lat,
-              lng: f.lng,
-              latStr: `${f.lat.toFixed(4)}° N`,
-              lngStr: `${f.lng.toFixed(4)}° E`,
-            },
-            sensorPlatform: f.satellite || 'VIIRS SNPP',
-            firstDetectedUtc: `${f.acq_date} UTC`,
-            timelineAge: 'Active (Recent)',
-            relativeTime: 'Recent',
-            radiantHeatMw: f.frp,
-            frpPeakMw: f.frp,
-            mlInference: f.classification.toUpperCase(),
-            confidence: f.confidence,
-            riskLevel: f.risk,
-            urgencyTier: f.risk === 'CRITICAL' ? 'TIER 1 - IMMEDIATE' : f.risk === 'HIGH' ? 'TIER 2 - PRIORITY' : 'ROUTINE',
-            ppacProximityKm: f.dist_km,
-            status: 'AWAITING VERIFICATION',
-            groundTruthClassification: undefined,
-            topoData: {
-              frontAdvance: 'N/A',
-              perimeter: `${f.dist_km} km`,
-              elevation: 'Unknown',
-              landCoverMatrix: `Dominant: ${f.lulc_dominant}`,
-              flameFrontWidth: 'N/A',
-              imageUrl: '',
-            },
-            thermalData: {
-              temperatureRange: 'SLSTR TIR',
-              contrast: `${f.frp} MW`,
-              facilityBufferCheck: `${f.dist_km} km`,
-              imageUrl: '',
-            },
-            lulcData: {
-              dominantClass: f.lulc_dominant,
-              cropsPct: f.lulc_crops,
-              treesPct: f.lulc_trees,
-              urbanPct: f.lulc_urban,
-              rangelandPct: f.lulc_rangeland,
-            },
-          }));
+          const eps: ThermalEpisode[] = data.items.map((f: any) =>
+            mapRawFireToEpisode(f, decisionMap.get(f.id))
+          );
           setEpisodes(eps);
         }
 
@@ -230,28 +283,186 @@ export default function App() {
     load();
   }, []);
 
-  const handleConfirmEpisode = (id: string, classification: string, confidence: number, notes: string, directAlert: boolean) => {
+  const handleConfirmEpisode = async (
+    id: string,
+    classification: string,
+    confidence: number,
+    notes: string,
+    directAlert: boolean
+  ): Promise<{ ok: boolean; error?: string }> => {
     const ep = episodes.find((e) => e.id === id);
-    if (!ep) return;
-    setEpisodes((prev) =>
-      prev.map((e) => e.id === id ? { ...e, status: 'CONFIRMED', groundTruthClassification: classification, confidence, notes, directAlertSent: directAlert } : e)
-    );
-    if (directAlert) {
-      setDispatchModalData({ isOpen: true, episode: ep, classification, confidence });
+    if (!ep) return { ok: false, error: 'Episode not found' };
+    try {
+      const res = await fetch(`${API}/reviews/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          episodeId: id,
+          classification,
+          confidence,
+          notes,
+          directAlert,
+          analystId: analyst.name || 'ANALYST',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return { ok: false, error: data.error || 'Failed to save confirmation to database' };
+      }
+
+      setEpisodes((prev) =>
+        prev.map((e) =>
+          e.id === id
+            ? {
+                ...e,
+                status: 'CONFIRMED',
+                groundTruthClassification: data.decision.classification,
+                confidence: data.decision.confidence,
+                notes: data.decision.notes,
+                directAlertSent: Boolean(data.decision.direct_alert_sent),
+                decisionTimestamp: data.decision.decision_timestamp,
+              }
+            : e
+        )
+      );
+      setEscalations((prev) =>
+        prev.map((esc) => (esc.episode_id === id && esc.status === 'OPEN' ? { ...esc, status: 'RESOLVED' } : esc))
+      );
+      if (data.stats) setReviewStats(data.stats);
+      if (directAlert) {
+        setDispatchModalData({ isOpen: true, episode: ep, classification, confidence });
+      }
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Network error while saving confirmation' };
     }
   };
 
-  const handleRejectGlint = (id: string) => {
-    setEpisodes((prev) =>
-      prev.map((e) => e.id === id ? { ...e, status: 'REJECTED_GLINT', confidence: 5, mlInference: 'Solar Glint (Rejected)' } : e)
-    );
+  const handleRejectGlint = async (
+    id: string,
+    reason?: string,
+    confidence?: number,
+    notes?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch(`${API}/reviews/reject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          episodeId: id,
+          reason: reason || 'Sensor Glint — Solar Artifact (Rejected)',
+          confidence: confidence ?? 5,
+          notes: notes || '',
+          analystId: analyst.name || 'ANALYST',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return { ok: false, error: data.error || 'Failed to save rejection to database' };
+      }
+
+      setEpisodes((prev) =>
+        prev.map((e) =>
+          e.id === id
+            ? {
+                ...e,
+                status: 'REJECTED_GLINT',
+                confidence: data.decision.confidence ?? 5,
+                mlInference: data.decision.rejection_reason || 'Solar Glint (Rejected)',
+                notes: data.decision.notes,
+                rejectionReason: data.decision.rejection_reason,
+                decisionTimestamp: data.decision.decision_timestamp,
+              }
+            : e
+        )
+      );
+      setEscalations((prev) =>
+        prev.map((esc) => (esc.episode_id === id && esc.status === 'OPEN' ? { ...esc, status: 'RESOLVED' } : esc))
+      );
+      if (data.stats) setReviewStats(data.stats);
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Network error while saving rejection' };
+    }
   };
 
-  const handleRequestSecondReview = (id: string) => {
-    alert(`Episode ${id} escalated to Senior Imagery Specialist.`);
+  const handleRequestSecondReview = async (
+    id: string,
+    reason: string,
+    notes?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch(`${API}/reviews/escalate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          episodeId: id,
+          reason,
+          notes: notes || reason,
+          escalatedBy: analyst.name || 'ANALYST',
+          escalatedTo: 'Senior Imagery Specialist',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return { ok: false, error: data.error || 'Failed to escalate incident in database' };
+      }
+
+      setEpisodes((prev) =>
+        prev.map((e) =>
+          e.id === id
+            ? {
+                ...e,
+                status: 'ESCALATED',
+                notes: data.decision.notes,
+                escalationReason: data.escalation.escalation_reason,
+                escalatedAt: data.escalation.escalated_at,
+                escalatedTo: data.escalation.escalated_to,
+                decisionTimestamp: data.decision.decision_timestamp,
+              }
+            : e
+        )
+      );
+      if (data.escalation) {
+        setEscalations((prev) => [data.escalation, ...prev]);
+      }
+      if (data.stats) setReviewStats(data.stats);
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Network error while escalating incident' };
+    }
   };
 
-  const handleSelectEpisodeToReview = (_id: string) => setActiveTab('review');
+  const handleSelectEpisodeToReview = async (id: string) => {
+    setPrioritizedEpisodeId(id);
+    setActiveTab('review');
+
+    // If already in loaded episodes, move to top without duplicating or altering status
+    const exists = episodes.some((e) => e.id === id);
+    if (exists) {
+      setEpisodes((prev) => {
+        const target = prev.find((e) => e.id === id);
+        if (!target) return prev;
+        return [target, ...prev.filter((e) => e.id !== id)];
+      });
+      return;
+    }
+
+    // Otherwise fetch full fire record from backend (e.g. map markers beyond first 200)
+    try {
+      const res = await fetch(`${API}/fires/${encodeURIComponent(id)}`);
+      if (res.ok) {
+        const f = await res.json();
+        const mapped = mapRawFireToEpisode(f);
+        setEpisodes((prev) => {
+          const filtered = prev.filter((e) => e.id !== mapped.id);
+          return [mapped, ...filtered];
+        });
+      }
+    } catch {
+      // ignore if offline
+    }
+  };
   const handleSelectEpisodeForMap = (id: string) => {
     // 1. Look up in loaded episodes
     const ep = episodes.find((e) => e.id === id);
@@ -342,6 +553,9 @@ export default function App() {
               {activeTab === 'review' && (
                 <ReviewQueueScreen
                   episodes={episodes}
+                  escalations={escalations}
+                  reviewStats={reviewStats}
+                  prioritizedEpisodeId={prioritizedEpisodeId}
                   onConfirmEpisode={handleConfirmEpisode}
                   onRejectGlint={handleRejectGlint}
                   onRequestSecondReview={handleRequestSecondReview}
@@ -370,6 +584,7 @@ export default function App() {
               )}
               {activeTab === 'map' && (
                 <MapDashboardScreen
+                  episodes={episodes}
                   onSelectEpisodeToReview={handleSelectEpisodeToReview}
                   onOpenFacilityDossier={handleOpenFacilityDossier}
                   targetHotspot={selectedMapTarget}

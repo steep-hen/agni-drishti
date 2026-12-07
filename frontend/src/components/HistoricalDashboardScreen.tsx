@@ -42,8 +42,12 @@ import {
 } from '../types';
 import { API } from '../lib/api';
 
-// Map pan controller for centering on candidates or facilities and resizing map tiles
-const MapPanController: React.FC<{ targetCoords: [number, number] | null }> = ({ targetCoords }) => {
+// Map pan controller for centering on candidates or fitting all 51 candidate bounds
+const MapPanController: React.FC<{
+  targetCoords: [number, number] | null;
+  fitBoundsPoints: [number, number][];
+  fitAllCounter: number;
+}> = ({ targetCoords, fitBoundsPoints, fitAllCounter }) => {
   const map = useMap();
 
   useEffect(() => {
@@ -59,8 +63,11 @@ const MapPanController: React.FC<{ targetCoords: [number, number] | null }> = ({
   useEffect(() => {
     if (targetCoords) {
       map.flyTo(targetCoords, 11, { duration: 1.2 });
+    } else if (fitBoundsPoints.length > 0) {
+      const bounds = L.latLngBounds(fitBoundsPoints);
+      map.fitBounds(bounds, { padding: [32, 32], maxZoom: 6 });
     }
-  }, [targetCoords, map]);
+  }, [targetCoords, fitBoundsPoints, fitAllCounter, map]);
   return null;
 };
 
@@ -178,7 +185,8 @@ export const HistoricalDashboardScreen: React.FC<HistoricalDashboardScreenProps>
   const [metadataDetails, setMetadataDetails] = useState<any>(null);
 
   // Map view state
-  const [mapTarget, setMapTarget] = useState<[number, number] | null>([22.0, 82.5]);
+  const [mapTarget, setMapTarget] = useState<[number, number] | null>(null);
+  const [fitAllCounter, setFitAllCounter] = useState(0);
   const [activeBaseLayer, setActiveBaseLayer] = useState<'CANVAS' | 'OSM' | 'SATELLITE'>('CANVAS');
   const [showFacilitiesLayer, setShowFacilitiesLayer] = useState(true);
   const [showDetectionsLayer, setShowDetectionsLayer] = useState(true);
@@ -310,8 +318,14 @@ export const HistoricalDashboardScreen: React.FC<HistoricalDashboardScreenProps>
     setSelectedDayNight('ALL');
     setSearchQuery('');
     setIsPlaying(false);
-    setMapTarget([22.0, 82.5]);
+    setMapTarget(null);
+    setFitAllCounter((c) => c + 1);
   };
+
+  const candidateBoundsPoints = useMemo<[number, number][]>(
+    () => candidates.filter((c) => c.lat && c.lng).map((c) => [c.lat, c.lng]),
+    [candidates]
+  );
 
   // Filtered and sorted candidate list
   const filteredCandidates = useMemo(() => {
@@ -870,7 +884,7 @@ export const HistoricalDashboardScreen: React.FC<HistoricalDashboardScreenProps>
                   Candidate Hotspots &amp; Industrial Infrastructure Map
                 </CardTitle>
                 <div className="text-[11px] text-muted-foreground flex items-center gap-2 mt-0.5">
-                  <span>51 Screening Groups</span>
+                  <span>{candidates.length} Screening Groups</span>
                   <span>•</span>
                   <span>{mapFacilities.length} Industrial Facilities</span>
                   <span>•</span>
@@ -932,13 +946,26 @@ export const HistoricalDashboardScreen: React.FC<HistoricalDashboardScreenProps>
               >
                 🔥 Points
               </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setSelectedCandidateId('ALL');
+                  setMapTarget(null);
+                  setFitAllCounter((c) => c + 1);
+                }}
+                className="h-7 px-2 text-[11px]"
+                title="Zoom to fit all 51 candidate groups"
+              >
+                🎯 Fit All ({candidates.length})
+              </Button>
             </div>
           </CardHeader>
 
           <CardContent className="p-0 flex-1 relative min-h-[460px]">
             <MapContainer
-              center={[22.0, 82.5]}
-              zoom={7}
+              center={[23.2, 81.5]}
+              zoom={5}
               className="w-full h-full min-h-[460px] z-0"
               attributionControl={false}
             >
@@ -969,7 +996,11 @@ export const HistoricalDashboardScreen: React.FC<HistoricalDashboardScreenProps>
                 />
               )}
 
-              <MapPanController targetCoords={mapTarget} />
+              <MapPanController
+                targetCoords={mapTarget}
+                fitBoundsPoints={candidateBoundsPoints}
+                fitAllCounter={fitAllCounter}
+              />
 
               {/* 1. Proximity Buffer Circles around active candidate */}
               {activeCandidate && showProximityBuffers && (
@@ -992,48 +1023,78 @@ export const HistoricalDashboardScreen: React.FC<HistoricalDashboardScreenProps>
                 </>
               )}
 
-              {/* 2. 51 Candidate Hotspot Markers */}
-              {candidates.map((c) => {
-                const isSelected = selectedCandidateId === c.candidate_id;
-                return (
-                  <Marker
-                    key={c.candidate_id}
-                    position={[c.lat, c.lng]}
-                    icon={candidateIcon(c.total_detections, isSelected)}
-                    eventHandlers={{
-                      click: () => {
-                        setSelectedCandidateId(c.candidate_id);
-                        handleOpenCandidateDossier(c);
-                      },
-                    }}
-                  >
-                    <Popup className="custom-leaflet-popup">
-                      <div className="p-1 space-y-1 text-xs">
-                        <div className="font-bold flex items-center justify-between gap-2">
-                          <span>{c.candidate_id}</span>
-                          <span className="text-[10px] text-amber-500 font-mono">
-                            {c.total_detections.toLocaleString()} dets
-                          </span>
+              {/* 2. All 51 Candidate Hotspot Markers (clustered when overlapping, spiderfied on click) */}
+              <MarkerClusterGroup
+                chunkedLoading
+                maxClusterRadius={28}
+                spiderfyOnMaxZoom={true}
+                showCoverageOnHover={false}
+                iconCreateFunction={(cluster: any) => {
+                  const count = cluster.getChildCount();
+                  return L.divIcon({
+                    html: `<div style="
+                      width: 32px;
+                      height: 32px;
+                      background: linear-gradient(135deg, #ef4444, #f97316);
+                      border: 2.5px solid #ffffff;
+                      box-shadow: 0 2px 10px rgba(239,68,68,0.65);
+                      border-radius: 50%;
+                      display: flex;
+                      align-items: center;
+                      justify-content: center;
+                      color: #ffffff;
+                      font-family: monospace;
+                      font-size: 11px;
+                      font-weight: 800;
+                    ">${count}</div>`,
+                    className: 'custom-cand-cluster',
+                    iconSize: [32, 32],
+                    iconAnchor: [16, 16],
+                  });
+                }}
+              >
+                {candidates.map((c) => {
+                  const isSelected = selectedCandidateId === c.candidate_id;
+                  return (
+                    <Marker
+                      key={c.candidate_id}
+                      position={[c.lat, c.lng]}
+                      icon={candidateIcon(c.total_detections, isSelected)}
+                      eventHandlers={{
+                        click: () => {
+                          setSelectedCandidateId(c.candidate_id);
+                          handleOpenCandidateDossier(c);
+                        },
+                      }}
+                    >
+                      <Popup className="custom-leaflet-popup">
+                        <div className="p-1 space-y-1 text-xs">
+                          <div className="font-bold flex items-center justify-between gap-2">
+                            <span>{c.candidate_id}</span>
+                            <span className="text-[10px] text-amber-500 font-mono">
+                              {c.total_detections.toLocaleString()} dets
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-muted-foreground">
+                            Nearest: <strong className="text-foreground">{c.nearest_facility_name}</strong> ({c.nearest_distance_km.toFixed(2)} km)
+                          </div>
+                          <div className="text-[10px] text-muted-foreground">
+                            Observation Days: {c.max_distinct_days} • Cells: {c.cell_count}
+                          </div>
+                          <div className="pt-1">
+                            <button
+                              onClick={() => handleOpenCandidateDossier(c)}
+                              className="w-full text-center py-1 bg-primary text-primary-foreground text-[10px] font-semibold rounded"
+                            >
+                              Open Candidate Dossier
+                            </button>
+                          </div>
                         </div>
-                        <div className="text-[11px] text-muted-foreground">
-                          Nearest: <strong className="text-foreground">{c.nearest_facility_name}</strong> ({c.nearest_distance_km.toFixed(2)} km)
-                        </div>
-                        <div className="text-[10px] text-muted-foreground">
-                          Observation Days: {c.max_distinct_days} • Cells: {c.cell_count}
-                        </div>
-                        <div className="pt-1">
-                          <button
-                            onClick={() => handleOpenCandidateDossier(c)}
-                            className="w-full text-center py-1 bg-primary text-primary-foreground text-[10px] font-semibold rounded"
-                          >
-                            Open Candidate Dossier
-                          </button>
-                        </div>
-                      </div>
-                    </Popup>
-                  </Marker>
-                );
-              })}
+                      </Popup>
+                    </Marker>
+                  );
+                })}
+              </MarkerClusterGroup>
 
               {/* 3. Facilities Layer */}
               {showFacilitiesLayer && (

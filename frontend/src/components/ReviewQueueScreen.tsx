@@ -15,26 +15,50 @@ import { Button } from './ui/button';
 import { Badge } from './ui/badge';
 import { Card } from './ui/card';
 
+interface ReviewEscalationItem {
+  id: number;
+  episode_id: string;
+  escalation_reason: string;
+  escalated_by?: string | null;
+  escalated_to: string;
+  status: string;
+  escalated_at: string;
+}
+
+interface ReviewStatsSummary {
+  confirmedCount: number;
+  rejectedCount: number;
+  escalatedCount: number;
+  totalDecisions: number;
+  openEscalationsCount: number;
+}
+
 interface ReviewQueueScreenProps {
   episodes: ThermalEpisode[];
-  onConfirmEpisode: (id: string, classification: string, confidence: number, notes: string, directAlert: boolean) => void;
-  onRejectGlint: (id: string) => void;
-  onRequestSecondReview: (id: string) => void;
+  escalations?: ReviewEscalationItem[];
+  reviewStats?: ReviewStatsSummary;
+  prioritizedEpisodeId?: string | null;
+  onConfirmEpisode: (id: string, classification: string, confidence: number, notes: string, directAlert: boolean) => Promise<{ ok: boolean; error?: string }>;
+  onRejectGlint: (id: string, reason?: string, confidence?: number, notes?: string) => Promise<{ ok: boolean; error?: string }>;
+  onRequestSecondReview: (id: string, reason: string, notes?: string) => Promise<{ ok: boolean; error?: string }>;
   onSelectEpisodeForMap?: (id: string) => void;
 }
 
 export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
   episodes,
+  escalations = [],
+  reviewStats,
+  prioritizedEpisodeId = null,
   onConfirmEpisode,
   onRejectGlint,
   onRequestSecondReview,
   onSelectEpisodeForMap,
 }) => {
-  const [selectedId, setSelectedId] = useState<string>(episodes[0]?.id || '');
+  const [selectedId, setSelectedId] = useState<string>(prioritizedEpisodeId || episodes[0]?.id || '');
   const selectedEpisode = episodes.find((e) => e.id === selectedId) || episodes[0];
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [confidenceFilter, setConfidenceFilter] = useState<'all' | '<60' | '60-75' | 'glint'>('all');
+  const [confidenceFilter, setConfidenceFilter] = useState<'all' | '<60' | '60-75' | 'glint' | 'escalated' | 'confirmed'>('all');
 
   const [classification, setClassification] = useState<string>(
     selectedEpisode?.groundTruthClassification || 'Wildfire — Active Front'
@@ -44,12 +68,20 @@ export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
   const [assessmentNotes, setAssessmentNotes] = useState<string>(
     selectedEpisode?.notes || 'Thermal anomaly confirmed outside registered facility buffer. Coordinates cross-checked against satellite imagery.'
   );
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [showEscalateBox, setShowEscalateBox] = useState<boolean>(false);
+  const [escalationReason, setEscalationReason] = useState<string>(
+    'Ambiguous thermal signature near facility boundary — requires second-level imagery review.'
+  );
 
   useEffect(() => {
     if (selectedEpisode) {
       setClassification(selectedEpisode.groundTruthClassification || 'Wildfire — Active Front');
       setAssessmentNotes(selectedEpisode.notes || `Thermal anomaly ${selectedEpisode.id} in ${selectedEpisode.districtState}. Verified.`);
       setConfidence(selectedEpisode.confidence > 70 ? Math.round(selectedEpisode.confidence) : 90);
+      setDirectAlert(selectedEpisode.directAlertSent ?? true);
+      setShowEscalateBox(false);
     }
   }, [selectedId]);
 
@@ -61,12 +93,48 @@ export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
     return () => clearInterval(interval);
   }, []);
 
-  const filteredEpisodes = episodes.filter((ep) => {
-    if (confidenceFilter === '<60') return ep.confidence < 60;
-    if (confidenceFilter === '60-75') return ep.confidence >= 60 && ep.confidence <= 75;
-    if (confidenceFilter === 'glint') return ep.confidence < 50 || ep.mlInference.toLowerCase().includes('glint');
-    return true;
+  // When navigated via Verify Episode from Tactical Map or Episodes, select and prioritize that episode at the top
+  useEffect(() => {
+    if (!prioritizedEpisodeId) return;
+    setSelectedId(prioritizedEpisodeId);
+    const targetEp = episodes.find((e) => e.id === prioritizedEpisodeId);
+    if (!targetEp || targetEp.status === 'AWAITING VERIFICATION') {
+      setConfidenceFilter('all');
+    } else if (targetEp.status === 'ESCALATED') {
+      setConfidenceFilter('escalated');
+    } else if (targetEp.status === 'CONFIRMED') {
+      setConfidenceFilter('confirmed');
+    } else if (targetEp.status === 'REJECTED_GLINT') {
+      setConfidenceFilter('glint');
+    }
+  }, [prioritizedEpisodeId]);
+
+  const pendingEpisodes = episodes.filter((ep) => ep.status === 'AWAITING VERIFICATION');
+
+  const rawFiltered = episodes.filter((ep) => {
+    if (confidenceFilter === 'all') return ep.status === 'AWAITING VERIFICATION';
+    if (confidenceFilter === '<60') return ep.status === 'AWAITING VERIFICATION' && ep.confidence < 60;
+    if (confidenceFilter === '60-75') return ep.status === 'AWAITING VERIFICATION' && ep.confidence >= 60 && ep.confidence <= 75;
+    if (confidenceFilter === 'glint') return ep.status === 'REJECTED_GLINT' || (ep.status === 'AWAITING VERIFICATION' && (ep.confidence < 50 || ep.mlInference.toLowerCase().includes('glint')));
+    if (confidenceFilter === 'escalated') return ep.status === 'ESCALATED';
+    if (confidenceFilter === 'confirmed') return ep.status === 'CONFIRMED';
+    return ep.status === 'AWAITING VERIFICATION';
   });
+
+  // Always move prioritizedEpisodeId to position 0 if present in current filtered view
+  const filteredEpisodes = prioritizedEpisodeId
+    ? [
+        ...rawFiltered.filter((ep) => ep.id === prioritizedEpisodeId),
+        ...rawFiltered.filter((ep) => ep.id !== prioritizedEpisodeId),
+      ]
+    : rawFiltered;
+
+  // Auto-select first available item in current tab if selected item was moved out (e.g. confirmed/rejected/escalated)
+  useEffect(() => {
+    if (filteredEpisodes.length > 0 && !filteredEpisodes.some((ep) => ep.id === selectedId)) {
+      setSelectedId(filteredEpisodes[0].id);
+    }
+  }, [filteredEpisodes, selectedId]);
 
   const handleSelectAll = () => {
     if (selectedIds.length === filteredEpisodes.length) {
@@ -83,16 +151,87 @@ export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
     );
   };
 
-  const handleConfirmCurrent = () => {
-    if (!selectedEpisode) return;
-    onConfirmEpisode(selectedEpisode.id, classification, confidence, assessmentNotes, directAlert);
+  const handleConfirmCurrent = async () => {
+    if (!selectedEpisode || isSubmitting) return;
+    setIsSubmitting(true);
+    setFeedback(null);
+    const result = await onConfirmEpisode(selectedEpisode.id, classification, confidence, assessmentNotes, directAlert);
+    setIsSubmitting(false);
+    if (result.ok) {
+      setFeedback({
+        type: 'success',
+        message: `Incident ${selectedEpisode.id} saved as CONFIRMED in database.`,
+      });
+    } else {
+      setFeedback({
+        type: 'error',
+        message: result.error || 'Failed to confirm incident.',
+      });
+    }
   };
 
-  const confirmedCount = episodes.filter(
-    (ep) => ep.status === 'CONFIRMED' || ep.groundTruthClassification?.includes('Confirmed')
-  ).length;
+  const handleRejectCurrent = async () => {
+    if (!selectedEpisode || isSubmitting) return;
+    setIsSubmitting(true);
+    setFeedback(null);
+    const result = await onRejectGlint(
+      selectedEpisode.id,
+      'Sensor Glint — Solar Artifact (Rejected)',
+      5,
+      assessmentNotes
+    );
+    setIsSubmitting(false);
+    if (result.ok) {
+      setFeedback({
+        type: 'success',
+        message: `Incident ${selectedEpisode.id} marked as REJECTED_GLINT in database.`,
+      });
+    } else {
+      setFeedback({
+        type: 'error',
+        message: result.error || 'Failed to reject incident.',
+      });
+    }
+  };
 
-  const falseDiscoveryPct = ((episodes.filter((ep) => ep.confidence < 50).length / Math.max(1, episodes.length)) * 100).toFixed(1);
+  const handleEscalateSubmit = async () => {
+    if (!selectedEpisode || isSubmitting) return;
+    if (!escalationReason.trim()) {
+      setFeedback({ type: 'error', message: 'Please enter an escalation reason.' });
+      return;
+    }
+    setIsSubmitting(true);
+    setFeedback(null);
+    const result = await onRequestSecondReview(selectedEpisode.id, escalationReason.trim(), assessmentNotes);
+    setIsSubmitting(false);
+    if (result.ok) {
+      setShowEscalateBox(false);
+      setFeedback({
+        type: 'success',
+        message: `Incident ${selectedEpisode.id} escalated for second-level review and saved to database.`,
+      });
+    } else {
+      setFeedback({
+        type: 'error',
+        message: result.error || 'Failed to escalate incident.',
+      });
+    }
+  };
+
+  const confirmedCount = Math.max(
+    episodes.filter((ep) => ep.status === 'CONFIRMED' || ep.groundTruthClassification?.includes('Confirmed')).length,
+    reviewStats?.confirmedCount || 0
+  );
+  const rejectedCount = Math.max(
+    episodes.filter((ep) => ep.status === 'REJECTED_GLINT').length,
+    reviewStats?.rejectedCount || 0
+  );
+  const escalatedCount = Math.max(
+    episodes.filter((ep) => ep.status === 'ESCALATED').length,
+    reviewStats?.escalatedCount || 0
+  );
+
+  const falseDiscoveryPct = ((episodes.filter((ep) => ep.status === 'REJECTED_GLINT' || ep.confidence < 50).length / Math.max(1, episodes.length)) * 100).toFixed(1);
 
   return (
     <div className="p-4 lg:p-8 max-w-[1680px] mx-auto space-y-6">
@@ -126,7 +265,9 @@ export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
           <Card className="min-w-[130px] p-3 bg-card border-border">
             <div className="text-[11px] text-muted-foreground">Verified</div>
             <div className="text-lg font-semibold font-mono text-foreground mt-0.5">{confirmedCount}</div>
-            <div className="text-[10px] text-muted-foreground">In Current Cycle</div>
+            <div className="text-[10px] text-muted-foreground">
+              {rejectedCount} Rejected • {escalatedCount} Escalated
+            </div>
           </Card>
 
           <Card className="min-w-[130px] p-3 bg-card border-border">
@@ -155,15 +296,27 @@ export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
           <Button 
             variant="secondary"
             size="sm"
-            disabled={selectedIds.length === 0}
-            onClick={() => {
-              selectedIds.forEach((id) => onConfirmEpisode(id, "industrial_activity", 90, "Batch verified.", false));
-              setSelectedIds([]);
+            disabled={selectedIds.length === 0 || isSubmitting}
+            onClick={async () => {
+              if (isSubmitting) return;
+              setIsSubmitting(true);
+              setFeedback(null);
+              const results = await Promise.all(
+                selectedIds.map((id) => onConfirmEpisode(id, "industrial_activity", 90, "Batch verified.", false))
+              );
+              setIsSubmitting(false);
+              const failed = results.filter((r) => !r.ok).length;
+              if (failed === 0) {
+                setFeedback({ type: 'success', message: `${selectedIds.length} incidents confirmed and saved to database.` });
+                setSelectedIds([]);
+              } else {
+                setFeedback({ type: 'error', message: `${failed} batch confirmation(s) failed to save.` });
+              }
             }}
             className="gap-1.5 text-xs"
           >
             <CheckCircle2 className="w-3.5 h-3.5" />
-            Batch Confirm ({selectedIds.length})
+            {isSubmitting ? 'Saving...' : `Batch Confirm (${selectedIds.length})`}
           </Button>
 
           <Button 
@@ -196,7 +349,7 @@ export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
                 : 'text-muted-foreground hover:text-foreground'
             }`}
           >
-            All ({episodes.length})
+            Pending ({pendingEpisodes.length})
           </button>
           <button
             onClick={() => setConfidenceFilter('<60')}
@@ -228,6 +381,26 @@ export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
           >
             Glint / Low
           </button>
+          <button
+            onClick={() => setConfidenceFilter('escalated')}
+            className={`px-2.5 py-1 rounded text-xs transition-colors ${
+              confidenceFilter === 'escalated'
+                ? 'bg-amber-500/20 text-amber-400 font-medium shadow-sm border border-amber-500/40'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            Escalated ({escalatedCount})
+          </button>
+          <button
+            onClick={() => setConfidenceFilter('confirmed')}
+            className={`px-2.5 py-1 rounded text-xs transition-colors ${
+              confidenceFilter === 'confirmed'
+                ? 'bg-emerald-500/20 text-emerald-400 font-medium shadow-sm border border-emerald-500/40'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            Confirmed ({confirmedCount})
+          </button>
         </div>
       </div>
 
@@ -238,7 +411,13 @@ export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
           <div className="flex items-center justify-between px-1">
             <span className="text-xs font-medium text-foreground flex items-center gap-1.5">
               <Flame className="w-3.5 h-3.5" />
-              Pending Anomalies ({filteredEpisodes.length})
+              {confidenceFilter === 'escalated'
+                ? `Escalated Review (${filteredEpisodes.length})`
+                : confidenceFilter === 'confirmed'
+                ? `Confirmed Incidents (${filteredEpisodes.length})`
+                : confidenceFilter === 'glint'
+                ? `Glint / Rejected (${filteredEpisodes.length})`
+                : `Pending Anomalies (${filteredEpisodes.length})`}
             </span>
             <span className="text-[11px] text-muted-foreground font-mono flex items-center gap-1.5">
               <RefreshCw className="w-3 h-3 text-muted-foreground" />
@@ -249,6 +428,7 @@ export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
           <div className="space-y-2 max-h-[780px] overflow-y-auto pr-1">
             {filteredEpisodes.map((ep) => {
               const isSelected = ep.id === selectedId;
+              const isPrioritized = ep.id === prioritizedEpisodeId;
               const isChecked = selectedIds.includes(ep.id);
 
               return (
@@ -256,13 +436,17 @@ export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
                   key={ep.id}
                   onClick={() => setSelectedId(ep.id)}
                   className={`p-3.5 transition-all cursor-pointer border ${
-                    isSelected
+                    isPrioritized && isSelected
+                      ? 'border-orange-500 ring-1 ring-orange-500/60 bg-orange-500/10 shadow-md'
+                      : isSelected
                       ? 'border-foreground/80 bg-secondary/40 shadow-sm'
+                      : isPrioritized
+                      ? 'border-orange-500/60 bg-orange-500/5 hover:bg-orange-500/10'
                       : 'border-border bg-card hover:bg-secondary/20 hover:border-border/80'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <input
                         type="checkbox"
                         checked={isChecked}
@@ -273,9 +457,29 @@ export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
                       <span className="font-mono text-xs font-medium text-foreground">
                         {ep.id}
                       </span>
+                      {isPrioritized && (
+                        <Badge className="text-[9px] h-4 bg-orange-500/20 text-orange-400 border border-orange-500/50 font-semibold">
+                          SELECTED
+                        </Badge>
+                      )}
                       <Badge variant={ep.riskLevel === 'CRITICAL' ? 'destructive' : 'secondary'} className="text-[10px] h-4">
                         {ep.riskLevel}
                       </Badge>
+                      {ep.status === 'CONFIRMED' && (
+                        <Badge className="text-[9px] h-4 bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">
+                          CONFIRMED
+                        </Badge>
+                      )}
+                      {ep.status === 'REJECTED_GLINT' && (
+                        <Badge className="text-[9px] h-4 bg-red-500/20 text-red-400 border border-red-500/40">
+                          REJECTED_GLINT
+                        </Badge>
+                      )}
+                      {ep.status === 'ESCALATED' && (
+                        <Badge className="text-[9px] h-4 bg-amber-500/20 text-amber-400 border border-amber-500/40">
+                          ESCALATED
+                        </Badge>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1 text-[11px] text-muted-foreground font-mono">
@@ -329,16 +533,32 @@ export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
               {/* Dossier Header */}
               <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-border">
                 <div>
-                  <div className="flex items-center gap-2 mb-1.5">
+                  <div className="flex items-center gap-2 mb-1.5 flex-wrap">
                     <Badge variant="secondary" className="font-mono text-xs">
                       {selectedEpisode.id}
                     </Badge>
                     <Badge variant={selectedEpisode.riskLevel === 'CRITICAL' ? 'destructive' : 'secondary'}>
                       {selectedEpisode.riskLevel}
                     </Badge>
-                    <Badge variant="outline" className="text-xs text-muted-foreground">
+                    <Badge
+                      variant="outline"
+                      className={`text-xs ${
+                        selectedEpisode.status === 'CONFIRMED'
+                          ? 'border-emerald-500/50 text-emerald-400 bg-emerald-500/10'
+                          : selectedEpisode.status === 'REJECTED_GLINT'
+                          ? 'border-red-500/50 text-red-400 bg-red-500/10'
+                          : selectedEpisode.status === 'ESCALATED'
+                          ? 'border-amber-500/50 text-amber-400 bg-amber-500/10'
+                          : 'text-muted-foreground'
+                      }`}
+                    >
                       {selectedEpisode.status}
                     </Badge>
+                    {selectedEpisode.decisionTimestamp && (
+                      <span className="text-[10px] font-mono text-muted-foreground">
+                        Saved: {new Date(selectedEpisode.decisionTimestamp).toLocaleString()}
+                      </span>
+                    )}
                   </div>
                   <h2 className="text-base font-semibold text-foreground">
                     {selectedEpisode.title}
@@ -535,28 +755,96 @@ export const ReviewQueueScreen: React.FC<ReviewQueueScreenProps> = ({
                   />
                 </div>
 
+                {/* Escalation Notice Banner (when escalated for 2nd-level review) */}
+                {selectedEpisode.status === 'ESCALATED' && (
+                  <div className="p-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 text-xs space-y-1">
+                    <div className="font-semibold text-amber-400 flex items-center justify-between">
+                      <span>Escalated for Second-Level Review ({selectedEpisode.escalatedTo || 'Senior Imagery Specialist'})</span>
+                      {selectedEpisode.escalatedAt && (
+                        <span className="text-[10px] font-mono text-amber-300/80">
+                          {new Date(selectedEpisode.escalatedAt).toLocaleString()}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-muted-foreground">
+                      Reason: {selectedEpisode.escalationReason || escalations.find((e) => e.episode_id === selectedEpisode.id)?.escalation_reason || 'Pending senior review'}
+                    </div>
+                  </div>
+                )}
+
+                {/* Inline Escalation Reason Form */}
+                {showEscalateBox && (
+                  <div className="p-3 rounded-md border border-amber-500/40 bg-amber-500/5 space-y-2">
+                    <label className="text-xs font-medium text-amber-400 block">
+                      Escalation Reason (Second-Level Review)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={escalationReason}
+                      onChange={(e) => setEscalationReason(e.target.value)}
+                      className="w-full bg-input border border-border text-xs text-foreground rounded-md p-2 focus:border-ring focus:outline-none"
+                      placeholder="Specify reason for escalating to Senior Imagery Specialist..."
+                    />
+                    <div className="flex items-center justify-end gap-2">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={isSubmitting}
+                        onClick={() => setShowEscalateBox(false)}
+                        className="text-xs h-7"
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        size="sm"
+                        disabled={isSubmitting}
+                        onClick={handleEscalateSubmit}
+                        className="text-xs h-7 bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+                      >
+                        {isSubmitting ? 'Escalating...' : 'Submit Escalation'}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Save / Error Feedback Banner */}
+                {feedback && (
+                  <div
+                    className={`p-2.5 rounded-md border text-xs font-medium ${
+                      feedback.type === 'success'
+                        ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-400'
+                        : 'bg-red-500/10 border-red-500/40 text-red-400'
+                    }`}
+                  >
+                    {feedback.message}
+                  </div>
+                )}
+
                 {/* Actions */}
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <Button
                     onClick={handleConfirmCurrent}
-                    className="flex-1 gap-1.5 text-xs font-semibold bg-gradient-to-r from-emerald-600 to-emerald-500 hover:from-emerald-500 hover:to-emerald-400 text-white shadow-md shadow-emerald-500/25 transition-all"
+                    disabled={isSubmitting}
+                    className="flex-1 gap-1.5 text-xs font-semibold bg-gradient-to-r from-emerald-600 to-emerald-500 hover:from-emerald-500 hover:to-emerald-400 text-white shadow-md shadow-emerald-500/25 transition-all disabled:opacity-60"
                   >
                     <Check className="w-3.5 h-3.5" />
-                    Confirm Classification
+                    {isSubmitting ? 'Saving...' : 'Confirm Classification'}
                   </Button>
 
                   <Button
                     variant="outline"
-                    onClick={() => onRequestSecondReview(selectedEpisode.id)}
-                    className="text-xs border-amber-500/40 text-amber-400 hover:bg-amber-500/15 font-semibold transition-colors"
+                    disabled={isSubmitting}
+                    onClick={() => setShowEscalateBox((prev) => !prev)}
+                    className="text-xs border-amber-500/40 text-amber-400 hover:bg-amber-500/15 font-semibold transition-colors disabled:opacity-60"
                   >
                     Escalate
                   </Button>
 
                   <Button
                     variant="outline"
-                    onClick={() => onRejectGlint(selectedEpisode.id)}
-                    className="text-xs gap-1.5 border-red-500/40 text-red-400 hover:bg-red-500/15 font-semibold transition-colors"
+                    disabled={isSubmitting}
+                    onClick={handleRejectCurrent}
+                    className="text-xs gap-1.5 border-red-500/40 text-red-400 hover:bg-red-500/15 font-semibold transition-colors disabled:opacity-60"
                   >
                     <XCircle className="w-3.5 h-3.5" />
                     Mark as Glint

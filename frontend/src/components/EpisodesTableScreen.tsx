@@ -382,23 +382,41 @@ export const EpisodesTableScreen: React.FC<EpisodesTableScreenProps> = ({
                     </td>
 
                     <td className="p-3">
-                      {ep.riskLevel === 'CRITICAL' ? (
-                        <Badge variant="destructive" className="font-mono text-[10px] font-bold tracking-wider shadow-sm shadow-red-500/30 animate-pulse">
-                          CRITICAL
-                        </Badge>
-                      ) : ep.riskLevel === 'HIGH' ? (
-                        <Badge variant="warning" className="font-mono text-[10px] font-bold tracking-wider shadow-xs shadow-amber-500/30">
-                          HIGH
-                        </Badge>
-                      ) : ep.riskLevel === 'MODERATE' ? (
-                        <Badge variant="info" className="font-mono text-[10px] font-medium">
-                          MODERATE
-                        </Badge>
-                      ) : (
-                        <Badge variant="success" className="font-mono text-[10px] font-medium">
-                          ROUTINE
-                        </Badge>
-                      )}
+                      <div className="space-y-1">
+                        {ep.riskLevel === 'CRITICAL' ? (
+                          <Badge variant="destructive" className="font-mono text-[10px] font-bold tracking-wider shadow-sm shadow-red-500/30 animate-pulse">
+                            CRITICAL
+                          </Badge>
+                        ) : ep.riskLevel === 'HIGH' ? (
+                          <Badge variant="warning" className="font-mono text-[10px] font-bold tracking-wider shadow-xs shadow-amber-500/30">
+                            HIGH
+                          </Badge>
+                        ) : ep.riskLevel === 'MODERATE' ? (
+                          <Badge variant="info" className="font-mono text-[10px] font-medium">
+                            MODERATE
+                          </Badge>
+                        ) : (
+                          <Badge variant="success" className="font-mono text-[10px] font-medium">
+                            ROUTINE
+                          </Badge>
+                        )}
+                        <div>
+                          <Badge
+                            variant="outline"
+                            className={`font-mono text-[9px] h-4 ${
+                              ep.status === 'CONFIRMED'
+                                ? 'border-emerald-500/50 text-emerald-400 bg-emerald-500/10'
+                                : ep.status === 'REJECTED_GLINT'
+                                ? 'border-red-500/50 text-red-400 bg-red-500/10'
+                                : ep.status === 'ESCALATED'
+                                ? 'border-amber-500/50 text-amber-400 bg-amber-500/10'
+                                : 'text-muted-foreground'
+                            }`}
+                          >
+                            {ep.status}
+                          </Badge>
+                        </div>
+                      </div>
                     </td>
 
                     <td className="p-3 text-right" onClick={(e) => e.stopPropagation()}>

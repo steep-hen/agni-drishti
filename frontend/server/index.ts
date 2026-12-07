@@ -6,6 +6,8 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
 import { historicalRouter } from './historical.js';
+import { reviewsRouter, getReviewDecisionsMap } from './reviews.js';
+import { buildChatContext, ChatTurn } from './chatContext.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, '..', '.env') });
@@ -19,6 +21,9 @@ app.use(express.json());
 // Historical Analysis API (2019–2026)
 app.use('/api/historical', historicalRouter);
 app.use('/api', historicalRouter);
+
+// Analyst Review Queue Persistence API
+app.use('/api/reviews', reviewsRouter);
 
 // Load JSON data once at startup — keeps server fast
 const rawFires = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'fires.json'), 'utf-8'));
@@ -44,11 +49,6 @@ function normalizeState(state: string, lat: number, lng: number): string {
   return 'Karnataka';
 }
 
-const firesData = rawFires.map((f: any) => ({
-  ...f,
-  state: normalizeState(f.state, f.lat, f.lng),
-}));
-
 const facilitiesData = rawFacilities.map((fac: any) => {
   let s = (fac.state || '').trim();
   if (s.toLowerCase().includes('andhra')) s = 'Andhra Pradesh';
@@ -56,8 +56,43 @@ const facilitiesData = rawFacilities.map((fac: any) => {
   else if (s.toLowerCase().includes('karnataka')) s = 'Karnataka';
   else if (s.toLowerCase().includes('telangana')) s = 'Telangana';
   else if (s.toLowerCase().includes('kerala')) s = 'Kerala';
-  return { ...fac, state: s, name: (fac.name || '').trim() };
+  return { ...fac, state: s, name: (fac.name || '').trim(), type: (fac.type || '').trim() };
 });
+
+// Build facility name -> type lookup so industrial fires map accurately to refinery / thermal / mine
+const facilityTypeByName = new Map<string, string>();
+for (const fac of facilitiesData) {
+  if (fac.name) {
+    facilityTypeByName.set(fac.name.toLowerCase(), (fac.type || '').toLowerCase());
+  }
+}
+
+function normalizeFireCategory(f: any): string {
+  const cls = (f.classification || '').toLowerCase();
+  if (cls === 'non_industrial' || f.category === 'wildfire') return 'wildfire';
+
+  const title = (f.title || '').trim();
+  const facName = title.replace(/^Anomaly near\s+/i, '').trim().toLowerCase();
+  const facType = facilityTypeByName.get(facName) || '';
+
+  if (facType === 'mine' || /\b(mine|ocp|colliery|lignite|quarry|bauxite|iron ore)\b/i.test(facName)) {
+    return 'mine';
+  }
+  if (
+    facType === 'thermal_power_plant' ||
+    facType === 'steel_plant' ||
+    /\b(thermal|power|tpp|stpp|ntpc|ccgt|ccpp|gt|steel|cement|sponge|smelter|jsw)\b/i.test(facName)
+  ) {
+    return 'thermal';
+  }
+  return 'refinery';
+}
+
+const firesData = rawFires.map((f: any) => ({
+  ...f,
+  state: normalizeState(f.state, f.lat, f.lng),
+  category: normalizeFireCategory(f),
+}));
 
 console.log(`Loaded and normalized ${firesData.length} fires and ${facilitiesData.length} facilities`);
 
@@ -92,6 +127,25 @@ function matchesTimeRange(acqDate: string, timeRange: string): boolean {
   return true;
 }
 
+function enrichFireWithReview(fire: any, decisionsMap: ReturnType<typeof getReviewDecisionsMap>) {
+  const dec = decisionsMap.get(fire.id);
+  if (!dec) return fire;
+  return {
+    ...fire,
+    reviewStatus: dec.status,
+    groundTruthClassification: dec.classification ?? undefined,
+    reviewConfidence: dec.confidence ?? undefined,
+    reviewNotes: dec.notes ?? undefined,
+    directAlertSent: Boolean(dec.direct_alert_sent),
+    rejectionReason: dec.rejection_reason ?? undefined,
+    decisionTimestamp: dec.decision_timestamp,
+    escalationReason: dec.latest_escalation?.escalation_reason ?? undefined,
+    escalatedAt: dec.latest_escalation?.escalated_at ?? undefined,
+    escalatedTo: dec.latest_escalation?.escalated_to ?? undefined,
+    escalationStatus: dec.latest_escalation?.status ?? undefined,
+  };
+}
+
 // --- FIRES API ---
 // GET /api/fires?page=1&limit=50&category=wildfire&risk=CRITICAL&state=Karnataka&timeRange=30d&search=...
 app.get('/api/fires', (req, res) => {
@@ -120,6 +174,7 @@ app.get('/api/fires', (req, res) => {
   if (search) {
     const s = search.toLowerCase();
     filtered = filtered.filter((f: any) =>
+      f.id.toLowerCase().includes(s) ||
       f.title.toLowerCase().includes(s) ||
       f.state.toLowerCase().includes(s) ||
       f.classification.toLowerCase().includes(s)
@@ -128,7 +183,13 @@ app.get('/api/fires', (req, res) => {
 
   const total = filtered.length;
   const start = (page - 1) * limit;
-  const items = filtered.slice(start, start + limit);
+  let decisionsMap = new Map();
+  try {
+    decisionsMap = getReviewDecisionsMap();
+  } catch (err) {
+    console.warn('Could not load review decisions map:', err);
+  }
+  const items = filtered.slice(start, start + limit).map((f: any) => enrichFireWithReview(f, decisionsMap));
 
   res.json({ total, page, limit, pages: Math.ceil(total / limit), items });
 });
@@ -150,16 +211,28 @@ app.get('/api/fires/map', (req, res) => {
     filtered = filtered.filter((f: any) => matchesTimeRange(f.acq_date, timeRange));
   }
 
-  const markers = filtered.map((f: any) => ({
-    id: f.id,
-    lat: f.lat,
-    lng: f.lng,
-    risk: f.risk,
-    category: f.category,
-    frp: f.frp,
-    title: f.title,
-    state: f.state,
-  }));
+  let decisionsMap = new Map();
+  try {
+    decisionsMap = getReviewDecisionsMap();
+  } catch (err) {
+    console.warn('Could not load review decisions map:', err);
+  }
+
+  const markers = filtered.map((f: any) => {
+    const dec = decisionsMap.get(f.id);
+    return {
+      id: f.id,
+      lat: f.lat,
+      lng: f.lng,
+      risk: f.risk,
+      category: f.category,
+      frp: f.frp,
+      title: f.title,
+      state: f.state,
+      reviewStatus: dec?.status || 'AWAITING VERIFICATION',
+      groundTruthClassification: dec?.classification ?? undefined,
+    };
+  });
   res.json(markers);
 });
 
@@ -167,7 +240,13 @@ app.get('/api/fires/map', (req, res) => {
 app.get('/api/fires/:id', (req, res) => {
   const fire = firesData.find((f: any) => f.id === req.params.id);
   if (!fire) return res.status(404).json({ error: 'Not found' });
-  res.json(fire);
+  let decisionsMap = new Map();
+  try {
+    decisionsMap = getReviewDecisionsMap();
+  } catch (err) {
+    console.warn('Could not load review decisions map:', err);
+  }
+  res.json(enrichFireWithReview(fire, decisionsMap));
 });
 
 // --- FACILITIES API ---
@@ -201,7 +280,13 @@ app.get('/api/facilities', (req, res) => {
 
   const total = filtered.length;
   const start = (page - 1) * limit;
-  const items = filtered.slice(start, start + limit);
+  let decisionsMap = new Map();
+  try {
+    decisionsMap = getReviewDecisionsMap();
+  } catch (err) {
+    console.warn('Could not load review decisions map:', err);
+  }
+  const items = filtered.slice(start, start + limit).map((f: any) => enrichFireWithReview(f, decisionsMap));
 
   res.json({ total, page, limit, pages: Math.ceil(total / limit), items });
 });
@@ -409,8 +494,35 @@ app.get('/api/analytics', (req, res) => {
 
 // --- GEMINI POWERED OFFICER COPILOT API ---
 app.post('/api/chat', async (req, res) => {
-  const { query, customApiKey } = req.body;
-  const apiKey = (customApiKey || process.env.GEMINI_API_KEY || '').trim();
+  const rawQuery = req.body?.query;
+  const rawHistory = req.body?.history;
+  const customApiKey = req.body?.customApiKey;
+
+  if (typeof rawQuery !== 'string' || !rawQuery.trim()) {
+    return res.status(400).json({ error: 'INVALID_QUERY', message: 'Please enter a valid question.' });
+  }
+
+  const cleanQuery = rawQuery.trim().slice(0, 2000);
+  const cleanHistory: ChatTurn[] = Array.isArray(rawHistory)
+    ? rawHistory
+        .filter(
+          (m: any) =>
+            m &&
+            (m.sender === 'user' || m.sender === 'bot') &&
+            typeof m.text === 'string' &&
+            m.text.trim().length > 0
+        )
+        .slice(-10)
+        .map((m: any) => ({
+          sender: m.sender,
+          text: m.text.trim().slice(0, 2000),
+        }))
+    : [];
+
+  const apiKey = (typeof customApiKey === 'string' && customApiKey.trim()
+    ? customApiKey.trim()
+    : process.env.GEMINI_API_KEY || ''
+  ).trim();
 
   if (!apiKey) {
     return res.status(400).json({ error: 'NO_API_KEY', message: 'Gemini API key is not configured.' });
@@ -418,71 +530,73 @@ app.post('/api/chat', async (req, res) => {
 
   try {
     const ai = new GoogleGenAI({ apiKey });
+    const dynamicContextJson = buildChatContext(cleanQuery, cleanHistory, firesData, facilitiesData);
 
-    // Gather grounded facility data context
-    const topViolators = facilitiesData
-      .filter((f: any) => f.status === 'EXCEEDANCE')
-      .slice(0, 15)
-      .map((f: any) => `• ${f.name} (ID: ${f.id.trim()}, District: ${f.district.trim()}, State: ${f.state.trim()}, Status: ${f.status}, Risk Score: ${f.risk_score}, Fire Detections: ${f.fire_count}, Radiance Mean: ${f.avg_frp} MW)`)
-      .join('\n');
+    const systemInstruction = `You are the intelligent AI Data Assistant for **Agni Drishti** (National Thermal Radiation Surveillance & Industrial Compliance System).
+You assist environmental compliance officers, faculty, and analysts by answering questions accurately using ONLY the live, backend-calculated project datasets provided below.
 
-    const systemInstruction = `You are the Senior Environmental Compliance & Enforcement Officer AI Desk for the National Thermal Radiation Surveillance System (covering Southern Industrial Zone: Karnataka, Tamil Nadu, Andhra Pradesh, Telangana, Kerala).
-You assist Government Regulators, Pollution Control Boards (CPCB/SPCB), and Ministry Inspectors.
+LIVE BACKEND-CALCULATED PROJECT DATA (GROUND TRUTH):
+${dynamicContextJson}
 
-OFFICIAL VERIFIED REGISTRY FACTS:
-* Total Monitored Industrial Facilities: 208 heavy units (thermal power plants, refineries, petrochemicals, steel plants, cement, mines).
-* Monitored States: Karnataka (127 facilities, highest industrial cluster), Tamil Nadu (48 facilities), Andhra Pradesh (21 facilities), Telangana (9 facilities), Kerala (3 facilities).
-* Non-Industrial Thermal Anomalies (Total 126,558 satellite fire events - mainly agricultural stubble/biomass burning):
-  1. Telangana: 51,465 detections (40.7% - Highest non-industrial fires)
-  2. Andhra Pradesh: 24,726 detections (19.5%)
-  3. Karnataka: 24,154 detections (19.1%)
-  4. Tamil Nadu: 14,360 detections (11.3%)
-  5. Kerala: 2,064 detections (1.6% - Lowest)
-* Industrial Facility Violations & Exceedance:
-  - Karnataka leads with the highest number of non-compliant industrial facilities and thermal fire detections.
-* Key Exceedance Facilities currently on record:
-${topViolators}
+CORE INSTRUCTIONS:
+1. **Natural Language, Typos & Hinglish**: Understand the user's intent even with spelling mistakes ("whch facilty", "anomly"), incomplete sentences, informal English, or Hinglish/Hindi-English ("sabse jyada fire kis state me hai?", "konse year me max detections hue?"). Reply clearly in English (or match Hinglish lightly if helpful, keeping numbers and technical clarity exact).
+2. **Strict Factual Grounding**: Use ONLY the numbers, rankings, facility names, IDs, dates, and Review Queue counts from the LIVE BACKEND-CALCULATED PROJECT DATA above. NEVER invent, guess, or extrapolate any statistics, facility details, or records.
+3. **Conversation Memory & Follow-ups**: Use the conversation history to resolve follow-up references like "it", "that state", "second highest", "show its facilities", or "compare it with Karnataka" without asking the user to repeat themselves.
+4. **Dataset Distinction**: Clearly distinguish when relevant between:
+   - **Active Tactical Dataset** (5,646 sampled recent VIIRS fire episodes & 208 Southern Zone monitored industrial facilities),
+   - **Review Queue** (live SQLite-persisted Confirmed, Rejected, Escalated, and Pending counts — note both pending in the default 200-item UI batch and total pending across all 5,646 episodes),
+   - **Historical 2019–2026 Archive** (167,237 persistent detections across 51 candidate groups and 935 national inventory facilities; note that 2026 is a partial year up to 2026-09-04).
+5. **Unavailable Information Rule**: If the user asks for information that does NOT exist in the Agni Drishti datasets (for example: how many people/population live near a facility, weather forecast, stock prices, company executives, or anything outside the provided JSON), you MUST respond with:
+   "I'm sorry, but I'm unable to answer this question because the required information is not available in the Agni Drishti dataset."
+   If only part of a question is supported, answer the supported part accurately and state clearly what is unavailable.
+6. **Legal Notices**: If asked to draft a Show-Cause Notice for a facility present in the data, format an official notice citing its exact Facility ID, State/District, Risk Score, Fire Detections, Mean FRP, and Section 31A of the Air (Prevention and Control of Pollution) Act, 1981.
+7. **Formatting**: Use clean markdown headings (###), bullet points, and short tables when comparing states, years, or facilities. Keep technical terms (like FRP = Fire Radiative Power in MW) easy to understand.`;
 
-CORE OPERATIONAL RULES:
-1. Ground your answers strictly on the official registry facts above. Never hallucinate or make up facility names, IDs, numbers, or permit caps.
-2. If asked about state rankings (e.g. non-industrial vs industrial anomalies), provide the exact ranking with the official detection numbers.
-3. If an officer asks to draft a Show-Cause Notice, generate an official, formal legal notice citing the facility ID, Section 31A of the Air Act, and the recorded violations.
-4. If an officer asks for information not in the database (e.g. company executives, stock prices, weather, personal queries), explicitly state: "Information not available in official registry records."
-5. Format your response cleanly using bold headers (### Title), clean bullet points (•), and structured sections.`;
+    const contents = [
+      ...cleanHistory.map((turn) => ({
+        role: turn.sender === 'user' ? 'user' : 'model',
+        parts: [{ text: turn.text }],
+      })),
+      {
+        role: 'user',
+        parts: [{ text: cleanQuery }],
+      },
+    ];
 
     let response: any = null;
     const candidateModels = [
+      'gemini-3.5-flash-lite',
       'gemini-flash-latest',
       'gemini-3.8-flash',
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
-      'gemini-2.0-flash',
-      'gemini-1.5-flash'
+      'gemini-flash-lite-latest',
     ];
 
     let lastError: any = null;
     for (const model of candidateModels) {
       try {
-        const timeoutMs = 25000; // 25s per model attempt
+        const timeoutMs = 25000;
         const withTimeout = <T>(promise: Promise<T>, ms: number): Promise<T> =>
           Promise.race([
             promise,
             new Promise<T>((_, reject) =>
               setTimeout(() => reject(new Error(`Timeout after ${ms}ms`)), ms)
-            )
+            ),
           ]);
         response = await withTimeout(
           ai.models.generateContent({
             model,
-            contents: query,
+            contents,
             config: {
               systemInstruction,
-              temperature: 0.2,
-            }
+              temperature: 0.15,
+            },
           }),
           timeoutMs
         );
-        if (response?.text) { console.log(`✅ Success with model: ${model}`); break; }
+        if (response?.text) {
+          console.log(`✅ Chat success with model: ${model}`);
+          break;
+        }
       } catch (err: any) {
         console.warn(`⚠️  Model ${model} failed: ${err.message}`);
         lastError = err;
@@ -496,8 +610,8 @@ CORE OPERATIONAL RULES:
     const replyText = response.text || 'No response generated.';
     res.json({ reply: replyText, source: 'gemini' });
   } catch (err: any) {
-    console.error('Gemini API error:', err);
-    res.status(500).json({ error: 'GEMINI_ERROR', message: err.message || 'Error communicating with Gemini API' });
+    console.error('Gemini API error:', err?.message || 'Unknown error');
+    res.status(500).json({ error: 'GEMINI_ERROR', message: 'Error communicating with Gemini API.' });
   }
 });
 

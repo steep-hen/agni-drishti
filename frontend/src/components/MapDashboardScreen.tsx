@@ -1,9 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Building2, ChevronRight, X } from 'lucide-react';
 import { MapContainer, TileLayer, Marker, useMap } from 'react-leaflet';
 import MarkerClusterGroup from 'react-leaflet-cluster';
 import L from 'leaflet';
 import { useTheme } from '../lib/theme';
+import { ThermalEpisode } from '../types';
 import { Button } from './ui/button';
 import { Badge } from './ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card';
@@ -17,9 +18,12 @@ type Hotspot = {
   category: string;
   frp: number;
   title: string;
+  reviewStatus?: string;
+  groundTruthClassification?: string;
 };
 
 interface MapDashboardScreenProps {
+  episodes?: ThermalEpisode[];
   onSelectEpisodeToReview: (id: string) => void;
   onOpenFacilityDossier: (facilityId?: string) => void;
   targetHotspot?: Hotspot | null;
@@ -91,6 +95,7 @@ const createCustomIcon = (risk: string, category: string, isSelected: boolean) =
 };
 
 export const MapDashboardScreen: React.FC<MapDashboardScreenProps> = ({
+  episodes = [],
   onSelectEpisodeToReview,
   onOpenFacilityDossier,
   targetHotspot,
@@ -117,17 +122,36 @@ export const MapDashboardScreen: React.FC<MapDashboardScreenProps> = ({
       .catch(() => console.warn('Could not fetch map markers from API'));
   }, []);
 
-  const filteredHotspots = selectedCategory === 'ALL'
-    ? allHotspots
-    : allHotspots.filter((h) => h.category === selectedCategory.toLowerCase());
+  const syncedHotspots = useMemo(() => {
+    if (!episodes || episodes.length === 0) return allHotspots;
+    const epMap = new Map(episodes.map((e) => [e.id, e]));
+    return allHotspots.map((h) => {
+      const ep = epMap.get(h.id);
+      if (!ep) return h;
+      return {
+        ...h,
+        reviewStatus: ep.status,
+        groundTruthClassification: ep.groundTruthClassification,
+      };
+    });
+  }, [allHotspots, episodes]);
 
-  // Guarantee that selectedHotspot is always rendered as a marker on the map
-  const hasSelectedMarker = selectedHotspot && filteredHotspots.some((h) => h.id === selectedHotspot.id);
-  const displayedMarkers = selectedHotspot && !hasSelectedMarker
-    ? [selectedHotspot, ...filteredHotspots]
+  const activeSelectedHotspot = useMemo(() => {
+    if (!selectedHotspot) return null;
+    return syncedHotspots.find((h) => h.id === selectedHotspot.id) || selectedHotspot;
+  }, [selectedHotspot, syncedHotspots]);
+
+  const filteredHotspots = selectedCategory === 'ALL'
+    ? syncedHotspots
+    : syncedHotspots.filter((h) => h.category === selectedCategory.toLowerCase());
+
+  // Guarantee that activeSelectedHotspot is always rendered as a marker on the map
+  const hasSelectedMarker = activeSelectedHotspot && filteredHotspots.some((h) => h.id === activeSelectedHotspot.id);
+  const displayedMarkers = activeSelectedHotspot && !hasSelectedMarker
+    ? [activeSelectedHotspot, ...filteredHotspots]
     : filteredHotspots;
 
-  const criticalCount = allHotspots.filter((h) => h.risk === 'CRITICAL').length;
+  const criticalCount = syncedHotspots.filter((h) => h.risk === 'CRITICAL').length;
 
   return (
     <div className="relative w-full h-[calc(100vh-3.25rem)] min-h-[640px] bg-background overflow-hidden flex flex-col select-none">
@@ -271,16 +295,30 @@ export const MapDashboardScreen: React.FC<MapDashboardScreenProps> = ({
       </div>
 
       {/* Inspector Detail Card when marker selected */}
-      {selectedHotspot && (
+      {activeSelectedHotspot && (
         <Card className="absolute bottom-6 right-4 lg:right-6 z-[1000] max-w-sm w-full bg-card/95 backdrop-blur-md border-border shadow-xl">
           <CardHeader className="p-4 pb-2">
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Badge variant={selectedHotspot.risk === 'CRITICAL' ? 'default' : 'secondary'} className="font-mono text-[10px]">
-                  {selectedHotspot.risk}
+              <div className="flex items-center gap-2 flex-wrap">
+                <Badge variant={activeSelectedHotspot.risk === 'CRITICAL' ? 'default' : 'secondary'} className="font-mono text-[10px]">
+                  {activeSelectedHotspot.risk}
+                </Badge>
+                <Badge
+                  variant="outline"
+                  className={`font-mono text-[10px] ${
+                    activeSelectedHotspot.reviewStatus === 'CONFIRMED'
+                      ? 'border-emerald-500/50 text-emerald-400 bg-emerald-500/10'
+                      : activeSelectedHotspot.reviewStatus === 'REJECTED_GLINT'
+                      ? 'border-red-500/50 text-red-400 bg-red-500/10'
+                      : activeSelectedHotspot.reviewStatus === 'ESCALATED'
+                      ? 'border-amber-500/50 text-amber-400 bg-amber-500/10'
+                      : 'text-muted-foreground'
+                  }`}
+                >
+                  {activeSelectedHotspot.reviewStatus || 'AWAITING VERIFICATION'}
                 </Badge>
                 <span className="text-xs font-mono text-muted-foreground">
-                  {selectedHotspot.id}
+                  {activeSelectedHotspot.id}
                 </span>
               </div>
               <Button
@@ -296,10 +334,10 @@ export const MapDashboardScreen: React.FC<MapDashboardScreenProps> = ({
               </Button>
             </div>
             <CardTitle className="text-xs font-semibold text-foreground pt-1 leading-snug">
-              {selectedHotspot.title}
+              {activeSelectedHotspot.title}
             </CardTitle>
             <div className="text-[11px] font-mono text-muted-foreground">
-              {selectedHotspot.lat.toFixed(4)}° N, {selectedHotspot.lng.toFixed(4)}° E
+              {activeSelectedHotspot.lat.toFixed(4)}° N, {activeSelectedHotspot.lng.toFixed(4)}° E
             </div>
           </CardHeader>
 
@@ -308,13 +346,13 @@ export const MapDashboardScreen: React.FC<MapDashboardScreenProps> = ({
               <div>
                 <span className="text-[10px] text-muted-foreground block">Radiant Power</span>
                 <span className="font-mono font-medium text-foreground text-sm">
-                  {selectedHotspot.frp} MW
+                  {activeSelectedHotspot.frp} MW
                 </span>
               </div>
               <div>
                 <span className="text-[10px] text-muted-foreground block">Category</span>
                 <span className="font-medium text-foreground capitalize">
-                  {selectedHotspot.category}
+                  {activeSelectedHotspot.category}
                 </span>
               </div>
             </div>
@@ -323,7 +361,7 @@ export const MapDashboardScreen: React.FC<MapDashboardScreenProps> = ({
               <Button
                 size="sm"
                 className="flex-1 gap-1.5"
-                onClick={() => onSelectEpisodeToReview(selectedHotspot.id)}
+                onClick={() => onSelectEpisodeToReview(activeSelectedHotspot.id)}
               >
                 <span>Verify Episode</span>
                 <ChevronRight className="w-3.5 h-3.5" />
@@ -331,7 +369,7 @@ export const MapDashboardScreen: React.FC<MapDashboardScreenProps> = ({
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => onOpenFacilityDossier(selectedHotspot.id)}
+                onClick={() => onOpenFacilityDossier(activeSelectedHotspot.id)}
               >
                 Facility Info
               </Button>

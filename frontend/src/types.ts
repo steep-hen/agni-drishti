@@ -110,10 +110,15 @@ export interface ThermalEpisode {
   urgencyTier: UrgencyTier;
   ppacProximityKm: number; // 8.4
   isCanopyBreach?: boolean;
-  status: 'AWAITING VERIFICATION' | 'CONFIRMED' | 'RECLASSIFIED' | 'REJECTED_GLINT';
+  status: 'AWAITING VERIFICATION' | 'CONFIRMED' | 'RECLASSIFIED' | 'REJECTED_GLINT' | 'ESCALATED';
   groundTruthClassification?: string;
   notes?: string;
   directAlertSent?: boolean;
+  decisionTimestamp?: string;
+  rejectionReason?: string;
+  escalationReason?: string;
+  escalatedAt?: string;
+  escalatedTo?: string;
   
   // Detailed imagery & metadata
   topoData?: {

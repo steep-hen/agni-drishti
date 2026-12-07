@@ -345,6 +345,17 @@ const annualAggregateTimeline = Array.from(annualAggregateMap.values())
     is_partial_year: e.year === 2026,
   }));
 
+// Export precomputed historical datasets for backend AI data assistant
+export function getHistoricalContextData() {
+  return {
+    candidates,
+    annualAggregateTimeline,
+    monthlyAggregateTimeline,
+    facilityInventory: facilityInventoryRaw,
+    metadata: metadataRaw,
+  };
+}
+
 // --- ROUTER ENDPOINTS ---
 
 // 1. GET /api/historical/summary
